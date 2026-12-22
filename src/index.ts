@@ -1,10 +1,16 @@
 export {
   waitForElement,
   waitForElements,
-  WaitForElementError,
-} from "./waitForElement";
+  observeElements,
+  waitForSelector,
+} from "./core";
+
+export { WaitForElementError, WaitForSelectorError } from "./types";
+
 export type {
   WaitForElementOptions,
   WaitForElementsOptions,
+  ObserveElementsOptions,
+  WaitForSelectorOptions,
   WaitReason,
-} from "./waitForElement";
+} from "./types";

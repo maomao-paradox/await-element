@@ -1,6 +1,6 @@
 {
   "name": "await-element",
-  "version": "1.0.1",
+  "version": "2.0.0",
   "description": "Wait for DOM elements with MutationObserver and polling fallback",
   "author": "XING",
   "type": "module",
@@ -29,10 +29,7 @@
   ],
   "scripts": {
     "build": "vite build",
-    "pretest": "npm run build",
-    "test": "node --test",
-    "prepublishOnly": "npm test",
-    "prepack": "npm run build"
+    "test": "npm run build && node --test test/*.test.cjs"
   },
   "keywords": [
     "dom",
