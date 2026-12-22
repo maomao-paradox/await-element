@@ -1,2 +1,10 @@
-export { waitForSelector } from './waitForElement'
-export type { WaitForSelectorOptions } from './waitForElement'
+export {
+  waitForElement,
+  waitForElements,
+  WaitForElementError,
+} from "./waitForElement";
+export type {
+  WaitForElementOptions,
+  WaitForElementsOptions,
+  WaitReason,
+} from "./waitForElement";

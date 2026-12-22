@@ -1,91 +1,166 @@
 /**
  * @author XING
- * @version v1.0.0
+ * @version v2.1.0
  * @license MIT
- * @sequence X
  * @file src/waitForElement.ts
- * @date 2026-02-05T02:38:01.698Z
+ * @date 2026-02-05
  */
 
+/* -------------------- 类型定义 -------------------- */
+
+/** 等待失败的原因 */
+export type WaitReason =
+  | "timeout" // 超过 timeout 仍未满足条件
+  | "abort" // 外部 signal.abort()
+  | "max-attempts" // once 模式下 maxWaitTimes 耗尽仍未找到
+  | "invalid-selector"
+  | "init-failed"; // initCallback 抛错
+
 /**
- * 优化后的等待元素选项接口
+ * 等待失败时抛出的错误，携带已收集到的元素。
+ * 调用方可通过 `err instanceof WaitForSelectorError` 区分失败原因。
  */
-export interface WaitForSelectorOptions {
+export class WaitForElementError extends Error {
+  constructor(
+    public readonly reason: WaitReason,
+    public readonly found: HTMLElement[],
+    message?: string,
+  ) {
+    super(message ?? `[waitForElement] ${reason}`);
+    this.name = "WaitForElementError";
+  }
+}
+
+/** 通用配置（不含终止条件与 once） */
+interface BaseWaitOptions {
+  /**
+   * CSS 选择器，数组表示 OR 关系。
+   * ⚠️ 优先使用稳定属性锚点（如 `[data-testid="submit"]`），
+   *    避免层级路径（`#app > div > div > button`）——上游多包一层 div 即失效。
+   */
   selector: string | string[];
-  callback?: (element: HTMLElement | any, ...args: any[]) => void;
-  callbackArgs?: any[];
-  iframeSelector?: string;
-  maxWaitTimes?: number;
-  timeout?: number;
+
+  /**
+   * 每命中一个新元素触发一次（流式处理用）。
+   * 若只需最终结果，建议用 `await` 返回值而非 callback。
+   */
+  callback?: (element: HTMLElement) => void;
+
+  /**
+   * 查找根容器。不传则使用 `document`。
+   *
+   * 支持三种形态（`pickRoot` 自动分派）：
+   * - 真 `<iframe>`：取 `contentDocument`
+   * - shadow host：取 `shadowRoot`
+   * - wujie / 普通容器：同层渲染，直接在容器内查询
+   *
+   * ⚠️ 原 `iframeSelector` 只处理 `contentDocument`，wujie 容器（`<wujie-app>`）
+   *    两者都没有，会静默退回 `document` 导致参数失效。已改名并修正。
+   */
+  containerSelector?: string;
+
+  /** 轮询间隔（ms），默认 100 */
   interval?: number;
+
+  /**
+   * 命中后的二次过滤，用于**动态条件**（如可见性 `el.offsetParent !== null`）。
+   * 静态属性匹配请直接写进 `selector`，不要用 filter。
+   */
   filter?: (element: HTMLElement) => boolean;
-  once?: boolean; // 当设置为true时，找到第一个匹配元素后立即停止搜索
+
+  /** 是否使用 MutationObserver，默认 true。显式 false 时退化为纯轮询 */
   useMutationObserver?: boolean;
+
+  /**
+   * 传给 `MutationObserver.observe` 的配置，默认 `{ childList: true, subtree: true }`。
+   * 若开启 `attributes` / `characterData`，增量查询优化会退化为全量扫描。
+   */
   observerOptions?: MutationObserverInit;
+
+  /** 外部取消信号。不传则只能靠 timeout / maxWaitTimes 结束 */
   signal?: AbortSignal;
-  initCallback?: (...args: any[]) => void;
+
+  /** 搜索开始前执行；抛错会以 `init-failed` reject */
+  initCallback?: () => void;
+
+  /** 打开内部日志（默认 false，生产环境保持关闭） */
+  debug?: boolean;
+}
+
+/**
+ * 终止条件：`timeout` 与 `maxWaitTimes` **互斥**。
+ * 原实现两者并存且 `maxWaitTimes` 会强制开启轮询、覆盖 observer 节奏，
+ * 这里用判别联合从类型上禁止同时传入。
+ */
+type StopCondition =
+  | { timeout?: number; maxWaitTimes?: never }
+  | { maxWaitTimes: number; timeout?: never };
+
+/** waitForElement 的配置（隐含 once 语义，无需再传 once） */
+export type WaitForElementOptions = BaseWaitOptions & StopCondition;
+
+/** waitForElements 的配置（默认收集全部，可传 once 显式只等第一个） */
+export type WaitForElementsOptions = BaseWaitOptions &
+  StopCondition & {
+    /** 找到第一个匹配后立即停止；此时返回值仍为数组（长度 ≤ 1） */
+    once?: boolean;
+  };
+
+/* -------------------- 内部工具 -------------------- */
+
+/** 查询根节点类型：三者都有 querySelectorAll，且都是 Node（可被 observe） */
+type RootNode = Document | DocumentFragment | Element;
+
+/** 在任意 Node 上做 querySelectorAll，非查询节点返回空数组 */
+function elementQueryAll(node: Node, selector: string): HTMLElement[] {
+  if (!("querySelectorAll" in node)) return [];
+  return Array.from(
+    (node as ParentNode).querySelectorAll<HTMLElement>(selector),
+  );
 }
 
 /* -------------------- 状态机 -------------------- */
-class SearchState {
-  /** 已经找到的元素 */
-  readonly found = new Set<HTMLElement>();
-  /** 已触发回调的元素（WeakSet 不阻碍 GC） */
-  private readonly called = new WeakSet<HTMLElement>();
 
-  stopReason: "first" | "count" | "times" | "timeout" | "abort" | null = null;
+class SearchState {
+  /** 已找到的元素（强引用，settle 前持有） */
+  readonly found = new Set<HTMLElement>();
+  /** 已触发过回调的元素（WeakSet，不阻碍 GC） */
+  private readonly called = new WeakSet<HTMLElement>();
+  /** 已执行的检查次数 */
   checkTimes = 0;
 
-  constructor(public opts: WaitForSelectorOptions) {}
+  constructor(public readonly opts: WaitForElementsOptions) {}
 
-  /** 是否该停下来了 */
-  shouldStop(): boolean {
-    const { once, maxWaitTimes } = this.opts;
-    if (once && this.found.size >= 1) {
-      this.stopReason = "first";
-      return true;
-    }
-    if (
-      typeof maxWaitTimes === "number" &&
-      maxWaitTimes > 0 &&
-      this.checkTimes >= maxWaitTimes
-    ) {
-      this.stopReason = "times";
-      return true;
-    }
-    return false;
-  }
-
-  /** 尝试收录一个元素；返回 true 表示是“新”元素 */
+  /** 尝试收录一个元素；返回 true 表示是"新"元素 */
   addIfNew(el: HTMLElement): boolean {
-    if (this.called.has(el)) {
-      return false;
-    }
+    if (this.called.has(el)) return false;
     this.called.add(el);
     this.found.add(el);
     return true;
   }
-}
 
-function elementQueryAll(node: Node, selector: string): HTMLElement[] {
-  if (!("querySelectorAll" in node)) return [];
-  return Array.from(
-    (node as Element | DocumentFragment).querySelectorAll<HTMLElement>(
-      selector,
-    ),
-  );
+  /** 是否设置了 maxWaitTimes（需要轮询推进计数） */
+  get hasAttemptLimit(): boolean {
+    return (
+      typeof this.opts.maxWaitTimes === "number" && this.opts.maxWaitTimes > 0
+    );
+  }
 }
 
 /* -------------------- 真正干活的 searcher -------------------- */
+
 class ElementSearcher {
   private observer: MutationObserver | null = null;
+  /** observer 观察失败时标记，下次 searchOnce 尝试重连 */
+  private observerNeedsReconnect = false;
   private scheduledSearchId: ReturnType<typeof setTimeout> | null = null;
   private timeoutId: ReturnType<typeof setTimeout> | null = null;
   private cleanupFunctions: Array<() => void> = [];
   private readonly state: SearchState;
-  private root: Document | DocumentFragment;
+  private root: RootNode;
   private started = false;
   private settled = false;
+  private cleanedUp = false;
   private iframeLoadBound = false;
   private abortHandler: (() => void) | null = null;
   private pendingMutations: MutationRecord[] = [];
@@ -93,22 +168,25 @@ class ElementSearcher {
   private readonly selectors: string[];
 
   constructor(
-    private opts: WaitForSelectorOptions,
+    private readonly opts: WaitForElementsOptions,
     state: SearchState,
-    private resolve: (
-      value:
-        | [HTMLElement[], () => void]
-        | PromiseLike<[HTMLElement[], () => void]>,
-    ) => void,
-    private reject: (err: Error) => void,
-    private signal: AbortSignal,
+    private readonly resolve: (value: [HTMLElement[], () => void]) => void,
+    private readonly reject: (err: Error) => void,
+    private readonly signal: AbortSignal,
   ) {
     this.state = state;
     this.selectors = Array.from(
       new Set(Array.isArray(opts.selector) ? opts.selector : [opts.selector]),
     );
-    this.root = this.pickRoot(); // 主文档或 iframe document
+    this.root = this.pickRoot();
     this.bindAbort();
+  }
+
+  /** 统一日志出口，受 debug 开关控制 */
+  private log(level: "warn" | "error", ...args: unknown[]): void {
+    if (this.opts.debug) {
+      console[level]("[waitForElement]", ...args);
+    }
   }
 
   /** 开始第一次查找 */
@@ -116,12 +194,19 @@ class ElementSearcher {
     if (this.started || this.settled) return;
     this.started = true;
 
-    // 初始化回调
+    // initCallback 异常应 reject，而非静默继续
     if (typeof this.opts.initCallback === "function") {
       try {
         this.opts.initCallback();
       } catch (e) {
-        console.error("[waitForSelector] initCallback error:", e);
+        this.finishReject(
+          new WaitForElementError(
+            "init-failed",
+            [],
+            `initCallback failed: ${e}`,
+          ),
+        );
+        return;
       }
     }
     if (this.settled) return;
@@ -134,23 +219,62 @@ class ElementSearcher {
     this.searchOnce();
   }
 
-  /** 监听 iframe 加载事件，确保 iframe 重新加载时能及时更新根节点 */
+  /* ========== 根节点解析 ========== */
+
+  /**
+   * 解析查找根节点。支持：
+   * - 真 iframe：取 contentDocument（等 load 完成）
+   * - shadow host：取 shadowRoot
+   * - wujie / 普通容器：同层渲染，直接返回容器本身
+   */
+  private pickRoot(): RootNode {
+    const { containerSelector } = this.opts;
+    if (!containerSelector) return document;
+
+    const container = document.querySelector(containerSelector);
+    if (!container) return document;
+
+    // 真 iframe
+    if (container.tagName === "IFRAME") {
+      const iframe = container as HTMLIFrameElement;
+      try {
+        const doc = iframe.contentDocument ?? iframe.contentWindow?.document;
+        if (doc && (!doc.readyState || doc.readyState !== "loading")) {
+          return doc;
+        }
+      } catch (e) {
+        this.log("warn", "iframe access error, fallback to main document", e);
+      }
+      return document; // iframe 仍在加载，等 load 事件后 searchOnce 重新解析
+    }
+
+    // shadow host
+    if (container.shadowRoot) return container.shadowRoot;
+
+    // wujie / 普通容器：同层渲染，DOM 就在容器内
+    return container;
+  }
+
+  /** 监听 iframe load 事件，仅对真 iframe 绑定（wujie 无需） */
   private bindIframeLoadListener(): void {
-    const { iframeSelector } = this.opts;
-    if (!iframeSelector || this.iframeLoadBound) return;
+    const { containerSelector } = this.opts;
+    if (!containerSelector || this.iframeLoadBound) return;
+
+    const container = document.querySelector(containerSelector);
+    if (!container || container.tagName !== "IFRAME") return;
 
     const handleLoad = (e: Event) => {
-      const target = e.target as HTMLElement;
+      const target = e.target as HTMLElement | null;
       if (
-        target?.tagName === "IFRAME" &&
+        target &&
+        target.tagName === "IFRAME" &&
         typeof target.matches === "function" &&
-        target.matches(iframeSelector)
+        target.matches(containerSelector)
       ) {
         this.scheduleSearch(0);
       }
     };
 
-    // 捕获阶段监听，能捕获到 iframe 的 load
     document.addEventListener("load", handleLoad, true);
     this.iframeLoadBound = true;
     this.cleanupFunctions.push(() => {
@@ -159,48 +283,13 @@ class ElementSearcher {
     });
   }
 
-  /* ========== 内部实现 ========== */
-  private pickRoot(): Document | DocumentFragment {
-    const { iframeSelector } = this.opts;
-    if (!iframeSelector) {
-      return document;
-    }
-
-    const iframe = document.querySelector<HTMLIFrameElement>(iframeSelector);
-    if (!iframe) {
-      return document;
-    } // 找不到 iframe 就退回主文档
-    try {
-      const frameDocument =
-        iframe.contentDocument || iframe.contentWindow?.document;
-      if (
-        frameDocument &&
-        (!frameDocument.readyState || frameDocument.readyState !== "loading")
-      ) {
-        return frameDocument;
-      }
-      // 某些页面把 iframe 内容挂在 iframe 元素自己的 ShadowRoot 上；
-      // contentDocument 不可用或仍在加载时，保留该路径。
-      if (iframe.shadowRoot) {
-        return iframe.shadowRoot;
-      }
-      if (!frameDocument) {
-        // iframe 还在加载，返回主文档，等 load 后再切
-        return document;
-      }
-      // iframe 还在加载，返回主文档，等 load 后再切
-      return document;
-    } catch (e) {
-      console.warn(
-        "[waitForSelector] iframe access error, fallback to main document",
-      );
-      return document;
-    }
-  }
+  /* ========== 取消与超时 ========== */
 
   private bindAbort(): void {
     this.abortHandler = () => {
-      this.finishReject(new Error("aborted"));
+      this.finishReject(
+        new WaitForElementError("abort", Array.from(this.state.found)),
+      );
     };
     if (this.signal.aborted) {
       this.abortHandler();
@@ -211,90 +300,114 @@ class ElementSearcher {
 
   private scheduleTimeout(): void {
     if (this.settled) return;
-    const { timeout = 30000 } = this.opts;
-    if (timeout <= 0) {
-      return;
-    }
+    const timeout = this.opts.timeout ?? 30000;
+    if (timeout <= 0) return;
     this.timeoutId = setTimeout(() => {
-      this.state.stopReason = "timeout";
-      this.finishResolve();
+      if (this.opts.once) {
+        // 等单个：超时是失败
+        this.finishReject(
+          new WaitForElementError("timeout", Array.from(this.state.found)),
+        );
+      } else {
+        // 收集多个：超时是正常结束，返回已收集元素
+        this.finishResolve();
+      }
     }, timeout);
   }
 
+  /* ========== 核心查找 ========== */
+
   /** 单次查找 + 回调 + 终止判断 */
   private searchOnce(): void {
-    if (this.settled || this.signal.aborted) {
-      return;
-    }
+    if (this.settled || this.signal.aborted) return;
     this.scheduledSearchId = null;
     this.state.checkTimes++;
+
+    // 尝试重连 observer（root 切换时观察可能失败）
+    if (this.observer && this.observerNeedsReconnect) {
+      if (this.observeRoot()) this.observerNeedsReconnect = false;
+    }
+
     const mutations = this.pendingMutations;
     this.pendingMutations = [];
     const mutationOverflow = this.mutationOverflow;
     this.mutationOverflow = false;
 
-    // 重新检查根节点，确保捕获到动态加载的内容
+    // 重新解析 root（容器可能晚出现 / iframe 可能刚加载完）
     const currentRoot = this.pickRoot();
     let rootChanged = false;
     if (currentRoot !== this.root) {
       this.root = currentRoot;
       rootChanged = true;
-      // 如果有observer，重新设置观察
       if (this.observer) {
         this.observer.disconnect();
         if (!this.observeRoot()) {
-          this.observer = null;
+          this.observerNeedsReconnect = true; // 不置 null，下次重试
         }
       }
     }
 
-    let list: HTMLElement[] = [];
+    let list: HTMLElement[];
     try {
       list = this.queryElements(mutations, rootChanged || mutationOverflow);
     } catch (e) {
-      console.warn("[waitForSelector] invalid selector:", e);
-      // 非法选择器直接停掉，避免死循环
       this.finishReject(
-        new Error(`invalid selector "${this.selectors.join(", ")}"`),
+        new WaitForElementError(
+          "invalid-selector",
+          [],
+          `invalid selector "${this.selectors.join(", ")}": ${e}`,
+        ),
       );
       return;
     }
 
     for (const el of list) {
-      if (!this.passesFilter(el)) {
-        continue;
-      }
+      if (!this.passesFilter(el)) continue;
       if (this.state.addIfNew(el)) {
         this.fireCallback(el);
-        if (this.settled) break;
-        if (this.state.shouldStop()) {
+        if (this.settled) return;
+        if (this.opts.once) {
           this.finishResolve();
-          break;
+          return;
         }
       }
     }
 
-    if (this.state.shouldStop()) {
-      this.finishResolve();
+    // maxWaitTimes 耗尽：once 模式视为失败，非 once 视为收集结束
+    const maxWaitTimes = this.opts.maxWaitTimes;
+    if (
+      typeof maxWaitTimes === "number" &&
+      maxWaitTimes > 0 &&
+      this.state.checkTimes >= maxWaitTimes
+    ) {
+      if (this.opts.once) {
+        this.finishReject(new WaitForElementError("max-attempts", []));
+      } else {
+        this.finishResolve();
+      }
       return;
     }
 
-    // 没使用 observer 时靠轮询；设置 maxWaitTimes 时也保留轮询兜底，
-    // 否则页面没有 Mutation 时永远无法达到检查次数上限。
-    if (!this.observer || this.hasAttemptLimit() || this.opts.iframeSelector) {
-      this.scheduleSearch(this.opts.interval || 100);
+    // 调度下一次检查：
+    // - 无 observer：纯轮询
+    // - observer 需要重连：轮询兜底
+    // - 有 maxWaitTimes：需轮询推进 checkTimes
+    if (
+      !this.observer ||
+      this.observerNeedsReconnect ||
+      this.state.hasAttemptLimit
+    ) {
+      this.scheduleSearch(this.opts.interval ?? 100);
     }
   }
 
-  private hasAttemptLimit(): boolean {
-    return (
-      typeof this.opts.maxWaitTimes === "number" && this.opts.maxWaitTimes > 0
-    );
-  }
-
   /**
-   * 首次检查或复杂 MutationObserver 配置执行全量查询；默认 childList
-   * 监听只查询新增子树，避免页面频繁更新时反复扫描整个 document。
+   * 查询匹配元素。
+   * 首次检查 / 复杂 MutationObserver 配置 / 存在 removedNodes / :has() 选择器
+   * 时执行全量查询；否则只查新增子树。
+   *
+   * 注意：filter 已不再阻止增量查询——候选元素已在文档中，filter 在其上执行
+   * 不影响正确性。
    */
   private queryElements(
     mutations: MutationRecord[],
@@ -308,7 +421,6 @@ class ElementSearcher {
         (observerOptions.childList === true &&
           !observerOptions.attributes &&
           !observerOptions.characterData)) &&
-      !this.opts.filter &&
       this.selectors.every((selector) => !/:has\s*\(/i.test(selector)) &&
       mutations.every(
         (mutation) =>
@@ -320,9 +432,7 @@ class ElementSearcher {
           ),
       );
 
-    if (!canUseAddedSubtrees) {
-      return this.queryRoot();
-    }
+    if (!canUseAddedSubtrees) return this.queryRoot();
 
     const candidates = new Set<HTMLElement>();
     for (const mutation of mutations) {
@@ -335,12 +445,10 @@ class ElementSearcher {
         }
         for (const selector of this.selectors) {
           if (node.nodeType === Node.ELEMENT_NODE) {
-            const element = node as HTMLElement;
-            if (element.matches(selector)) candidates.add(element);
+            const el = node as HTMLElement;
+            if (el.matches(selector)) candidates.add(el);
           }
-          elementQueryAll(node, selector).forEach((element) =>
-            candidates.add(element),
-          );
+          elementQueryAll(node, selector).forEach((el) => candidates.add(el));
         }
       }
     }
@@ -352,82 +460,77 @@ class ElementSearcher {
     for (const selector of this.selectors) {
       this.root
         .querySelectorAll<HTMLElement>(selector)
-        .forEach((element) => elements.add(element));
+        .forEach((el) => elements.add(el));
     }
     return Array.from(elements);
   }
 
-  /** 触发外部回调 */
+  /** 触发外部回调（类型安全，无 any） */
   private fireCallback(el: HTMLElement): void {
-    const { callback, callbackArgs = [] } = this.opts;
-    if (callback) {
-      try {
-        callback(el, ...callbackArgs);
-      } catch (e) {
-        console.error("[waitForSelector] callback error:", e);
-      }
+    const { callback } = this.opts;
+    if (!callback) return;
+    try {
+      callback(el);
+    } catch (e) {
+      this.log("error", "callback error:", e);
     }
   }
 
-  /** 过滤器 */
   private passesFilter(el: HTMLElement): boolean {
     const { filter } = this.opts;
-    if (!filter) {
-      return true;
-    }
+    if (!filter) return true;
     try {
       return filter(el);
     } catch (e) {
-      console.error("[waitForSelector] filter error:", e);
+      this.log("error", "filter error:", e);
       return false;
     }
   }
 
-  /** 建立 MutationObserver */
+  /* ========== MutationObserver ========== */
+
   private buildObserver(): void {
-    if (this.signal.aborted || typeof MutationObserver === "undefined") {
-      return;
-    }
+    if (this.signal.aborted || typeof MutationObserver === "undefined") return;
     try {
       this.observer = new MutationObserver((records) => {
-        // MutationObserver 一轮内可能收到大量记录，统一合并为一次检查。
-        this.scheduleSearch(Math.min(this.opts.interval || 100, 50), records);
+        // 一轮内可能收到大量记录，合并为一次检查
+        this.scheduleSearch(Math.min(this.opts.interval ?? 100, 50), records);
       });
       if (!this.observeRoot()) {
         this.observer = null;
       }
     } catch (e) {
-      console.warn(
-        "[waitForSelector] MutationObserver failed, fallback to polling:",
-        e,
-      );
+      this.log("warn", "MutationObserver failed, fallback to polling:", e);
       this.observer = null;
     }
   }
 
-  /** 观察当前 root；root 变化时复用同一个 observer。 */
+  /** 观察当前 root；root 变化时复用同一个 observer */
   private observeRoot(): boolean {
     if (!this.observer || this.settled) return false;
     try {
       this.observer.observe(
         this.root,
-        this.opts.observerOptions || { childList: true, subtree: true },
+        this.opts.observerOptions ?? { childList: true, subtree: true },
       );
       return true;
     } catch (e) {
-      console.warn("[waitForSelector] failed to observe root:", e);
+      this.log("warn", "failed to observe root:", e);
       return false;
     }
   }
 
-  /** 合并轮询和 MutationObserver 的检查调度，避免重复定时器。 */
+  /**
+   * 合并轮询和 MutationObserver 的检查调度。
+   * trailing 去抖：已有调度时不重置，避免高频 mutation 饿死调度。
+   */
   private scheduleSearch(
     delay: number,
     mutations: MutationRecord[] = [],
   ): void {
     if (this.settled) return;
+
     if (mutations.length > 0) {
-      // 持续高频更新时限制缓存记录数量；超出后下一轮做一次全量查询。
       if (this.pendingMutations.length + mutations.length > 500) {
         this.pendingMutations = [];
         this.mutationOverflow = true;
@@ -435,21 +538,27 @@ class ElementSearcher {
         this.pendingMutations.push(...mutations);
       }
     }
-    if (this.scheduledSearchId !== null) {
-      clearTimeout(this.scheduledSearchId);
-    }
+
+    // 已有调度：不重置（trailing 去抖）
+    if (this.scheduledSearchId !== null) return;
+
     this.scheduledSearchId = setTimeout(
-      () => this.searchOnce(),
+      () => {
+        this.scheduledSearchId = null;
+        this.searchOnce();
+      },
       Math.max(0, delay),
     );
   }
 
+  /* ========== 收尾 ========== */
+
   private finishResolve(): void {
     if (this.settled) return;
     this.settled = true;
-    const cleanup = this.cleanup;
-    cleanup();
-    this.resolve([Array.from(this.state.found), cleanup]);
+    this.cleanup();
+    // 返回的 cleanup 是幂等的，settle 后调用为 no-op
+    this.resolve([Array.from(this.state.found), this.cleanup]);
   }
 
   private finishReject(error: Error): void {
@@ -459,12 +568,16 @@ class ElementSearcher {
     this.reject(error);
   }
 
-  /** 清理所有资源 */
+  /** 清理所有资源（幂等） */
   private cleanup = (): void => {
+    if (this.cleanedUp) return;
+    this.cleanedUp = true;
+
     this.observer?.disconnect();
     this.observer = null;
     this.pendingMutations = [];
     this.mutationOverflow = false;
+
     if (this.scheduledSearchId !== null) {
       clearTimeout(this.scheduledSearchId);
       this.scheduledSearchId = null;
@@ -477,22 +590,27 @@ class ElementSearcher {
       this.signal.removeEventListener("abort", this.abortHandler);
       this.abortHandler = null;
     }
-    // 执行所有清理函数
+
     this.cleanupFunctions.forEach((fn) => {
       try {
         fn();
       } catch (e) {
-        console.warn("[waitForSelector] cleanup error:", e);
+        this.log("warn", "cleanup error:", e);
       }
     });
     this.cleanupFunctions = [];
   };
 }
 
-/* -------------------- 对外唯一入口 -------------------- */
-export function waitForSelector(
-  options: WaitForSelectorOptions,
-): Promise<[targetElements: HTMLElement[], cleanup: () => void]> {
+/* -------------------- 内部共享实现 -------------------- */
+
+/**
+ * 校验入参并启动搜索器。
+ * 返回统一形态 `[HTMLElement[], cleanup]`，由外层入口按语义适配。
+ */
+function startSearch(
+  options: WaitForElementsOptions,
+): Promise<[HTMLElement[], () => void]> {
   if (!options || typeof options !== "object") {
     return Promise.reject(new Error("options are required"));
   }
@@ -521,8 +639,76 @@ export function waitForSelector(
       state,
       resolve,
       reject,
-      options.signal || new AbortController().signal,
+      options.signal ?? new AbortController().signal,
     );
     searcher.start();
   });
+}
+
+/* -------------------- 对外入口 -------------------- */
+
+/**
+ * 等待**第一个**匹配元素出现，找到即返回。
+ *
+ * 语义对齐 `document.querySelector` 的异步版本：
+ * 返回单个 `HTMLElement`，内部隐含 `once: true`，无需再传 `once`。
+ *
+ * @example
+ * ```ts
+ * try {
+ *   const [btn] = await waitForElement({
+ *     selector: '[data-testid="auth-login-submit-button"]',
+ *     timeout: 5000,
+ *   });
+ *   enrichQuickLogin(btn, { strategy: PositionStrategy.Down, offset: { y: 10 } });
+ * } catch (e) {
+ *   if (e instanceof WaitForSelectorError && e.reason === "timeout") {
+ *     // 显式超时分支
+ *   }
+ * }
+ * ```
+ */
+export function waitForElement(
+  options: WaitForElementOptions,
+): Promise<[HTMLElement, () => void]> {
+  return startSearch({ ...options, once: true }).then(([els, cleanup]) => {
+    const el = els[0];
+    if (!el) {
+      // 理论上不会发生：once 模式只有找到才 resolve
+      // 若出现说明内部状态机异常，抛错以便定位
+      throw new WaitForElementError("timeout", []);
+    }
+    return [el, cleanup] as [HTMLElement, () => void];
+  });
+}
+
+/**
+ * 等待匹配元素出现并收集。
+ *
+ * 语义对齐 `document.querySelectorAll` 的异步版本：
+ * 默认收集全部匹配元素；传 `once: true` 时只等第一个，但返回值仍为数组。
+ *
+ * @example 收集列表
+ * ```ts
+ * const [items, cleanup] = await waitForElements({
+ *   selector: ".list-item",
+ *   maxWaitTimes: 10,
+ *   interval: 200,
+ *   callback: (el) => bindItem(el),
+ * });
+ * ```
+ *
+ * @example 只想等第一个（仍返回数组）
+ * ```ts
+ * const [els] = await waitForElements({
+ *   selector: ".submit",
+ *   once: true,
+ *   timeout: 5000,
+ * });
+ * ```
+ */
+export function waitForElements(
+  options: WaitForElementsOptions,
+): Promise<[HTMLElement[], () => void]> {
+  return startSearch(options);
 }
