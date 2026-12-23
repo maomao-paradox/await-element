@@ -1,15 +1,6 @@
-/**
- * @author XING
- * @version v3.0.0
- * @license MIT
- * @file src/waitForElement.ts
- * @date 2026-02-05
- */
-
 import {
   ObserveElementsOptions,
   WaitForElementError,
-  WaitForElementOptions,
   WaitForElementsOptions,
 } from "./types";
 
@@ -24,7 +15,6 @@ function elementQueryAll(node: Node, selector: string): HTMLElement[] {
   );
 }
 
-/** 按 DOM 顺序排序（compareDocumentPosition） */
 function sortByDom(elements: HTMLElement[]): HTMLElement[] {
   return elements.slice().sort((a, b) => {
     if (a === b) return 0;
@@ -34,9 +24,99 @@ function sortByDom(elements: HTMLElement[]): HTMLElement[] {
   });
 }
 
+/** 稳定的字符串 hash（FNV-1a 变体），用于无 id 时生成去重 key */
+function hashString(str: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+/** 根据 selector + containerSelector 生成默认 key */
+function buildKey(opts: WaitForElementsOptions | ObserveElementsOptions): string {
+  if (opts.id) return `id:${opts.id}`;
+  const sel = Array.isArray(opts.selector)
+    ? opts.selector.join("\u0000")
+    : opts.selector;
+  return `auto:${hashString(`${sel}@@${opts.containerSelector ?? ""}`)}`;
+}
+
+/* -------------------- 共享 MutationObserver 池 -------------------- */
+
+type MutationSubscriber = (records: MutationRecord[]) => void;
+
+class SharedMutationObserver {
+  private observer: MutationObserver | null = null;
+  private subscribers = new Set<MutationSubscriber>();
+  private started = false;
+
+  /** 是否适用于共享池：默认 observerOptions、主文档 root、非 iframe/shadow */
+  canShare(opts: WaitForElementsOptions | ObserveElementsOptions): boolean {
+    if (opts.useMutationObserver === false) return false;
+    if (opts.observerOptions) return false; // 自定义配置走独立 observer
+    if (opts.containerSelector) {
+      const container = document.querySelector(opts.containerSelector);
+      if (!container) return true; // 容器暂不存在，退回主文档，可共享
+      if (container.tagName === "IFRAME") return false;
+      if (container.shadowRoot) return false;
+      // wujie / 普通容器：同层渲染，共享池观察 documentElement 能覆盖
+      return true;
+    }
+    return true;
+  }
+
+  subscribe(fn: MutationSubscriber): () => void {
+    if (typeof MutationObserver === "undefined") return () => {};
+    this.subscribers.add(fn);
+    this.ensureStarted();
+    return () => {
+      this.subscribers.delete(fn);
+      if (this.subscribers.size === 0) {
+        this.stop();
+      }
+    };
+  }
+
+  private ensureStarted(): void {
+    if (this.started) return;
+    if (!this.observer) {
+      this.observer = new MutationObserver((records) => {
+        // 广播给所有订阅者；每个订阅者自行调度
+        for (const fn of Array.from(this.subscribers)) {
+          try {
+            fn(records);
+          } catch {
+            /* 单个订阅者异常不影响其他 */
+          }
+        }
+      });
+    }
+    try {
+      this.observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+      });
+      this.started = true;
+    } catch {
+      /* documentElement 不可用等极端情况，退回独立 observer */
+      this.started = false;
+    }
+  }
+
+  private stop(): void {
+    this.observer?.disconnect();
+    this.observer = null;
+    this.started = false;
+  }
+}
+
+export const sharedObserver = new SharedMutationObserver();
+
 /* -------------------- 状态机 -------------------- */
 
-class SearchState {
+export class SearchState {
   readonly found = new Set<HTMLElement>();
   private readonly called = new WeakSet<HTMLElement>();
   checkTimes = 0;
@@ -65,7 +145,6 @@ class SearchState {
     );
   }
 
-  /** 终止条件：时间/次数/数量/静默 */
   get reachedElementLimit(): boolean {
     const opts = this.opts as WaitForElementsOptions | ObserveElementsOptions;
     if (
@@ -92,9 +171,10 @@ class SearchState {
 
 type SearcherMode = "once" | "collect" | "observe";
 
-class ElementSearcher {
+export class ElementSearcher {
   private observer: MutationObserver | null = null;
   private observerNeedsReconnect = false;
+  private unsubscribeShared: (() => void) | null = null;
   private scheduledSearchId: ReturnType<typeof setTimeout> | null = null;
   private timeoutId: ReturnType<typeof setTimeout> | null = null;
   private quietTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -299,6 +379,7 @@ class ElementSearcher {
           this.observerNeedsReconnect = true;
         }
       }
+      // 共享池模式下 root 变了不影响共享订阅（共享池观察 documentElement）
     }
 
     let list: HTMLElement[];
@@ -343,13 +424,11 @@ class ElementSearcher {
           return;
         }
 
-        // observe + once：回调第一个后自动停
         if (this.mode === "observe" && this.opts.once) {
           this.stopObserve();
           return;
         }
 
-        // 达到数量上限
         if (this.state.reachedElementLimit) {
           if (this.mode === "observe") {
             this.stopObserve();
@@ -361,7 +440,6 @@ class ElementSearcher {
       }
     }
 
-    // maxWaitTimes 耗尽
     const maxWaitTimes = this.opts.maxWaitTimes;
     if (
       typeof maxWaitTimes === "number" &&
@@ -378,7 +456,6 @@ class ElementSearcher {
       return;
     }
 
-    // 静默期重置
     if (
       this.mode === "collect" &&
       (collectedNew ||
@@ -390,7 +467,6 @@ class ElementSearcher {
       this.armQuietTimer();
     }
 
-    // 调度下一次检查
     if (
       !this.observer ||
       this.observerNeedsReconnect ||
@@ -460,7 +536,6 @@ class ElementSearcher {
     const { callback } = this.opts;
     if (!callback) return;
     this.state.callbackCount++;
-    // 找到命中的 selector（多 selector 时用于分派）
     let matched = "";
     for (const selector of this.selectors) {
       try {
@@ -474,7 +549,7 @@ class ElementSearcher {
     }
     try {
       const ret = callback(el, matched);
-      //@ts-ignore
+      // @ts-ignore
       if (ret && typeof (ret as Promise<unknown>).then === "function") {
         (ret as Promise<unknown>).catch((e) => {
           this.log("error", "async callback rejected:", e);
@@ -500,6 +575,34 @@ class ElementSearcher {
 
   private buildObserver(): void {
     if (this.signal.aborted || typeof MutationObserver === "undefined") return;
+
+    // 优先共享池
+    if (sharedObserver.canShare(this.opts)) {
+      this.unsubscribeShared = sharedObserver.subscribe((records) => {
+        // 共享池的 records 包含整个文档的 mutation，需要过滤到当前 root 子树
+        if (this.root === document) {
+          this.scheduleSearch(Math.min(this.opts.interval ?? 100, 50), records);
+        } else {
+          // 容器 root：只保留与 root 相关的 mutation
+          const filtered = records.filter((r) => {
+            const target = r.target;
+            return (
+              target === this.root ||
+              (this.root as Node).contains(target as Node)
+            );
+          });
+          if (filtered.length > 0) {
+            this.scheduleSearch(
+              Math.min(this.opts.interval ?? 100, 50),
+              filtered,
+            );
+          }
+        }
+      });
+      return;
+    }
+
+    // 独立 observer（自定义 observerOptions / iframe / shadow / 被禁用）
     try {
       this.observer = new MutationObserver((records) => {
         this.scheduleSearch(Math.min(this.opts.interval ?? 100, 50), records);
@@ -544,13 +647,10 @@ class ElementSearcher {
 
     if (this.scheduledSearchId !== null) return;
 
-    this.scheduledSearchId = setTimeout(
-      () => {
-        this.scheduledSearchId = null;
-        this.searchOnce();
-      },
-      Math.max(0, delay),
-    );
+    this.scheduledSearchId = setTimeout(() => {
+      this.scheduledSearchId = null;
+      this.searchOnce();
+    }, Math.max(0, delay));
   }
 
   /* ========== 结果收集与收尾 ========== */
@@ -582,7 +682,6 @@ class ElementSearcher {
     this.reject(error);
   }
 
-  /** observe 模式停止：不 reject，静默清理并调用 onStop */
   private stopObserve(): void {
     if (this.settled) return;
     this.settled = true;
@@ -593,6 +692,9 @@ class ElementSearcher {
   private cleanup = (): void => {
     if (this.cleanedUp) return;
     this.cleanedUp = true;
+
+    this.unsubscribeShared?.();
+    this.unsubscribeShared = null;
 
     this.observer?.disconnect();
     this.observer = null;
@@ -629,9 +731,10 @@ class ElementSearcher {
 
 /* -------------------- 入参校验 -------------------- */
 
-function validateSelectorSyntax(selector: string): Error | null {
+export function validateSelectorSyntax(
+  selector: string,
+): WaitForElementError | null {
   try {
-    // 用 DocumentFragment 试探，不触发真实 DOM 查询
     const frag = document.createDocumentFragment();
     frag.querySelector(selector);
     return null;
@@ -644,7 +747,9 @@ function validateSelectorSyntax(selector: string): Error | null {
   }
 }
 
-function validateSelector(selector: string | string[]): Error | null {
+export function validateSelector(
+  selector: string | string[],
+): Error | null {
   if (Array.isArray(selector)) {
     if (selector.length === 0)
       return new Error("selector array cannot be empty");
@@ -659,7 +764,7 @@ function validateSelector(selector: string | string[]): Error | null {
   return null;
 }
 
-function validateOptions(
+export function validateOptions(
   options: WaitForElementsOptions | ObserveElementsOptions,
 ): Error | null {
   if (!options || typeof options !== "object") {
@@ -670,7 +775,6 @@ function validateOptions(
   if (typeof document === "undefined") {
     return new Error("document is not available");
   }
-  // 新增：CSS 语法校验
   const selectors = Array.isArray(options.selector)
     ? options.selector
     : [options.selector];
@@ -681,9 +785,44 @@ function validateOptions(
   return null;
 }
 
+/* -------------------- 活跃监听注册表（覆盖模式） -------------------- */
+
+/** key -> stop 句柄；observeElements 用 */
+export const activeObservers = new Map<string, () => void>();
+
+export function registerObserver(
+  options: ObserveElementsOptions,
+  stop: () => void,
+): () => void {
+  const key = buildKey(options);
+  const prev = activeObservers.get(key);
+  if (prev) {
+    // 覆盖模式：先停旧的
+    try {
+      prev();
+    } catch {
+      /* ignore */
+    }
+    activeObservers.delete(key);
+  }
+  activeObservers.set(key, stop);
+
+  // 返回一个幂等 stop：调用时从注册表移除（若仍是自己）
+  return () => {
+    try {
+      stop();
+    } catch {
+      /* ignore */
+    }
+    if (activeObservers.get(key) === stop) {
+      activeObservers.delete(key);
+    }
+  };
+}
+
 /* -------------------- 共享启动 -------------------- */
 
-function startSearch(
+export function startSearch(
   mode: "once" | "collect",
   options: WaitForElementsOptions,
 ): Promise<[HTMLElement[], () => void]> {
@@ -703,111 +842,3 @@ function startSearch(
     searcher.start();
   });
 }
-
-/* -------------------- 对外入口 -------------------- */
-
-/**
- * 等待第一个匹配元素出现，找到即返回单元素。
- * 超时/中止/非法选择器以 WaitForElementError reject。
- */
-export async function waitForElement(
-  options: WaitForElementOptions,
-): Promise<[HTMLElement, () => void]> {
-  return startSearch("once", {
-    ...options,
-    once: true,
-  } as WaitForElementsOptions).then(([els, cleanup]) => {
-    const el = els[0];
-    if (!el) throw new WaitForElementError("timeout", []);
-    return [el, cleanup] as [HTMLElement, () => void];
-  });
-}
-
-/**
- * 等待匹配元素出现并收集。
- * 终止条件：timeout / maxWaitTimes / maxElements / quietMs / once。
- * once=true 时超时 reject；否则超时 resolve 已收集元素。
- */
-export function waitForElements(
-  options: WaitForElementsOptions,
-): Promise<[HTMLElement[], () => void]> {
-  const mode = options.once ? "once" : "collect";
-  return startSearch(mode, options);
-}
-
-/**
- * 后台流式监听：元素出现即回调，同步返回 stop 句柄（不返回 Promise）。
- * 适合浏览器扩展 / 用户脚本平铺注册多个监听。
- *
- * - 超时/abort/maxElements/maxWaitTimes/once/maxCallbacks 触发时自动停止监听
- * - 不产生 UnhandledRejection（无 Promise）
- * - callback 第二参数为命中的 selector（多 selector 时用于分派）
- */
-export function observeElements(options: ObserveElementsOptions): () => void {
-  const err = validateOptions(options);
-  if (err) {
-    // observe 无 Promise，校验失败直接抛错
-    throw err;
-  }
-
-  const state = new SearchState(options);
-  let stopFn: () => void = () => {};
-  const searcher = new ElementSearcher(
-    "observe",
-    options,
-    state,
-    () => {}, // observe 不 resolve
-    (e) => {
-      // observe 不应 reject，这里兜底日志
-      if (options.debug) console.error("[await-element]", e);
-    },
-    options.signal ?? new AbortController().signal,
-    () => {
-      stopFn();
-    },
-  );
-
-  // stop 句柄：外部手动停止
-  const ac = new AbortController();
-  stopFn = () => {
-    ac.abort();
-  };
-
-  // 把外部 signal 与内部 stop 联动
-  const combinedSignal = options.signal
-    ? AbortSignal.any
-      ? AbortSignal.any([options.signal, ac.signal])
-      : (() => {
-          // 降级：手动桥接
-          const c = new AbortController();
-          options.signal!.addEventListener("abort", () => c.abort(), {
-            once: true,
-          });
-          ac.signal.addEventListener("abort", () => c.abort(), { once: true });
-          return c.signal;
-        })()
-    : ac.signal;
-
-  // 重新构造 searcher，绑定 combinedSignal
-  const finalSearcher = new ElementSearcher(
-    "observe",
-    options,
-    state,
-    () => {},
-    (e) => {
-      if (options.debug) console.error("[await-element]", e);
-    },
-    combinedSignal,
-    () => {
-      ac.abort();
-    },
-  );
-  finalSearcher.start();
-
-  return () => {
-    ac.abort();
-  };
-}
-
-/** @deprecated 使用 waitForElement / waitForElements / observeElements */
-export const waitForSelector = waitForElements;

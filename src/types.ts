@@ -1,4 +1,3 @@
-
 /* -------------------- 类型定义 -------------------- */
 
 /** 等待失败的原因 */
@@ -25,6 +24,13 @@ export class WaitForElementError extends Error {
 export { WaitForElementError as WaitForSelectorError };
 
 interface CommonOptions {
+  /**
+   * 可选监听 ID。用于 observeElements 覆盖模式去重：
+   * 同 id 再次调用会先停止旧监听再启用新监听。
+   * 不填时默认用 selector + containerSelector 计算 hash。
+   */
+  id?: string;
+
   /**
    * CSS 选择器，数组表示 OR 关系。
    * 优先使用稳定属性锚点，避免脆弱层级路径。
@@ -65,12 +71,6 @@ interface CommonOptions {
   pruneRemoved?: boolean;
 }
 
-/**
- * 等待/收集的终止条件（可组合）：
- * - timeout：时间上限（ms），Infinity 或省略表示不限
- * - maxWaitTimes：保留旧参数语义（检查次数上限），与 timeout 互斥
- * - quietMs：静默期，最后一次 DOM 变化后 N ms 无变化即结束
- */
 type StopCondition =
   | { timeout?: number; maxWaitTimes?: never }
   | { maxWaitTimes: number; timeout?: never };
@@ -97,10 +97,6 @@ export type WaitForElementsOptions = CommonOptions &
     maxCallbacks?: number;
   };
 
-/**
- * 后台流式监听选项。
- * 不返回 Promise：同步返回 stop 句柄，适合扩展/用户脚本平铺注册多个监听。
- */
 export type ObserveElementsOptions = CommonOptions &
   StopCondition & {
     /** 每个新元素回调一次 */

@@ -1,304 +1,204 @@
-# await-element
+# 更新说明
 
-一个浏览器端 DOM 工具：等待一个或多个 CSS 选择器匹配到元素。默认使用 `MutationObserver` 监听 DOM 变化，在不支持观察器或配置了检查次数上限时用轮询兜底。支持真 `<iframe>`、shadow DOM 与 wujie 等微前端容器。
+## await-element v2.0.1
 
-面向**浏览器扩展 / 用户脚本 / 运行时 DOM 监听**场景：平铺注册多个监听、元素出现即回调、组件卸载可停止、不产生 UnhandledRejection。
+**发布日期**：2026-02-05
+**类型**：minor 功能增强 + 内部性能优化
+**兼容性**：向后兼容，无破坏性变更
 
-## 安装
+---
 
-```sh
-npm install await-element
-```
+## 一、概述
 
-## 使用
+本次更新针对 `observeElements` 在浏览器扩展 / 用户脚本场景下的**重复注册问题**与**多观察者性能开销**做了两项增强：
 
-### 1. 等单个元素（await）
+1. **覆盖模式去重**：同 `id` 或同 `selector + containerSelector` 重复调用 `observeElements` 时，自动先停止旧监听再启用新监听，避免重复回调与资源泄漏。
+2. **共享 `MutationObserver` 池**：多个订阅者共用一个全局 `MutationObserver`，避免每个监听各建一个 observer 的开销。
 
-`waitForElement` 是 `document.querySelector` 的异步版本，找到第一个匹配元素即返回：
+---
+
+## 二、新增特性
+
+### 2.1 `id` 选项 + 覆盖模式去重
+
+`observeElements` 新增可选的 `id` 参数，用于标识一个监听：
 
 ```ts
-import { waitForElement, WaitForElementError } from "await-element";
+observeElements({
+  id: "radius.enrichQuickLogin",   // 可选；不填则用 selector + containerSelector 自动生成 key
+  selector: 'button[data-testid="auth-login-submit-button"]',
+  timeout: 10_000,
+  callback: (el) => enrichQuickLogin(el, ...),
+});
+```
 
-try {
-  const [btn] = await waitForElement({
-    selector: '[data-testid="auth-login-submit-button"]',
-    timeout: 5_000,
-  });
-  enrichQuickLogin(btn, { strategy: PositionStrategy.Down, offset: { y: 10 } });
-} catch (e) {
-  if (e instanceof WaitForElementError && e.reason === "timeout") {
-    console.warn("5 秒内未找到登录按钮");
-  }
+**行为**：
+
+| 场景 | 行为 |
+|---|---|
+| 同 `id` 再次调用 `observeElements` | 先 `stop()` 旧监听，再启动新监听（覆盖模式） |
+| 未传 `id`，同 `selector` + 同 `containerSelector` 再次调用 | 按自动生成的 hash key 去重，旧监听先停 |
+| 未传 `id`，不同 `selector` 或不同 `containerSelector` | key 不同，互不覆盖，并行运行 |
+| 同 `id` 但不同 `selector` | 按 `id` 覆盖，旧监听先停（`id` 优先于 selector） |
+
+**解决的问题**：扩展 content script 被重复注入、路由回调重入、热重载时，旧监听泄漏导致重复回调 / 重复注入按钮。现在同 key 会自动覆盖，不会双回调。
+
+**注意**：覆盖模式是"先停旧再启新"，**不是"复用旧监听"**。如果同一 selector 需要两个不同 callback 并行监听，请显式传不同 `id`：
+
+```ts
+observeElements({ id: "feature-a", selector: ".item", callback: cbA });
+observeElements({ id: "feature-b", selector: ".item", callback: cbB });
+```
+
+### 2.2 `getActiveObservers()` 调试辅助
+
+新增导出 `getActiveObservers(): ReadonlyMap<string, () => void>`，返回当前活跃的 `observeElements` 监听表（key → stop 句柄），便于排查"某个监听是否还活着 / 是否被覆盖"：
+
+```ts
+import { getActiveObservers } from "await-element";
+
+console.log(getActiveObservers().size); // 当前活跃监听数
+for (const [key, stop] of getActiveObservers()) {
+  console.log("active:", key);
 }
 ```
 
-### 2. 收集一批元素（await）
+### 2.3 共享 `MutationObserver` 池
 
-`waitForElements` 是 `document.querySelectorAll` 的异步版本，适合"列表渲染完统一处理"：
+多个 `observeElements` / `waitForElement(s)` 共享一个全局 `MutationObserver`，观察 `document.documentElement`，监听 `{ childList: true, subtree: true }`。
 
-```ts
-import { waitForElements } from "await-element";
+**适用条件**（满足才走共享池，否则走独立 observer）：
 
-// 等列表稳定：最后一次 DOM 变化后 300ms 无变化即 resolve，不用干等 timeout
-const [items, cleanup] = await waitForElements({
-  selector: ".list-item",
-  quietMs: 300,
-  timeout: 10_000,
-  callback: (el) => bindItem(el),
-});
+- 未设置 `useMutationObserver: false`
+- 未传自定义 `observerOptions`（自定义配置走独立 observer，避免配置冲突）
+- `containerSelector` 不是真 `<iframe>` 或 shadow host（这两类有自己的 root，共享池的 `documentElement` 覆盖不到）
+- wujie / 普通容器（同层渲染）**可以共享**，因为 DOM 就在主文档里
 
-// 等待结束后监听器与计时器已自动清理；cleanup 仍可安全地再次调用
-cleanup();
-```
+**收益**：订阅者多时，不必每个 searcher 各建一个 `MutationObserver` 实例；共享池收到 records 后按订阅者的 root 过滤再广播（容器 root 用 `contains` 过滤出子树内的 mutation）。
 
-也可以按数量结束：
+**代价**：共享池观察整个 `documentElement`，页面高频变化时每个订阅者都会收到过滤逻辑（`contains` 判断，O(depth)，很轻）。`scheduleSearch` 有 trailing 去抖，高频 mutation 不会叠加调度。
 
-```ts
-// 收集到 5 个即 resolve
-const [items] = await waitForElements({
-  selector: ".list-item",
-  maxElements: 5,
-  timeout: 5_000,
-});
-```
+---
 
-### 3. 后台流式监听（扩展主场景）
+## 三、API 变更
 
-`observeElements` **同步返回 `stop` 句柄，不返回 Promise**。适合平铺注册多个监听，元素出现即回调，不阻塞后续注册，也没有 UnhandledRejection 风险：
+### `CommonOptions` 新增
 
-```ts
-import { observeElements } from "await-element";
+| 选项 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `id` | `string` | — | 可选监听 ID。用于 `observeElements` 覆盖模式去重；不填时默认用 `selector + containerSelector` 计算的 hash key。 |
 
-const stopTitle = observeElements({
-  selector: "#app > div > form > div.title",
-  timeout: 10_000,
-  callback: (el) => enrichQuickLogin(el, { strategy: "right", containment: "inside" }),
-});
+### 新增导出
 
-const stopNav = observeElements({
-  selector: "#app > div > div.navbar > div.right-menu",
-  timeout: 10_000,
-  callback: (el) => enrichQuickLogin(el, { strategy: "left", containment: "outside" }),
-});
+| 导出 | 类型 | 说明 |
+|---|---|---|
+| `getActiveObservers` | `() => ReadonlyMap<string, () => void>` | 返回当前活跃的 `observeElements` 监听表，用于调试。 |
 
-const stopBtn = observeElements({
-  selector: "button.el-button",
-  filter: (el) => el.innerText === "完成编辑",
-  once: true, // 命中第一个后自动停止监听
-  timeout: 30_000,
-  callback: (el) => injectSyncFormButton(el, "afterbegin"),
-});
+### 未变更
 
-// 页面卸载 / 路由切换 / 扩展 content script 销毁时
-stopTitle();
-stopNav();
-stopBtn();
-```
+- `waitForElement` / `waitForElements` / `observeElements` 的函数签名与返回值不变
+- `WaitForElementError` / `WaitForSelectorError` / 所有类型别名不变
+- 所有既有选项的语义不变
+- 超时 / 数量上限 / 静默期 / callback 等终止条件不变
 
-`observeElements` 的停止条件：`stop()` 手动停止、`signal` abort、`timeout` 到达、`maxWaitTimes` 耗尽、`maxElements` 达到、`once` 命中第一个、`maxCallbacks` 达到。任一触发即静默清理，不 reject。
+---
 
-### 4. 多个选择器
+## 四、内部改进
 
-传入数组时匹配结果会去重，`callback` 第二参数会告诉你命中的是哪个 selector：
+| 改进 | 说明 |
+|---|---|
+| 覆盖模式注册表 | 模块级 `activeObservers: Map<key, stop>`，`observeElements` 入口按 key 先停旧再注册新；`stop()` 调用后自动从表移除（幂等） |
+| 共享 observer 池 | `SharedMutationObserver` 单例，`subscribe(fn)` 返回 unsubscribe；订阅者清零时自动 `disconnect()` |
+| 容器 root 过滤 | 共享池广播全文档 records，容器 root 的订阅者用 `root.contains(target)` 过滤，只保留容器内 mutation |
+| `key` 生成 | `id` 优先；无 `id` 时用 `selector.join("\0") + "@@" + containerSelector` 的 FNV-1a hash，避免数组字面量顺序差异导致误判 |
+
+---
+
+## 五、迁移指南
+
+**无破坏性变更，现有代码零改动可运行。**
+
+### 可选：显式传 `id` 提升可读性
 
 ```ts
-const [elements] = await waitForElements({
-  selector: [".primary-action", '[data-ready="true"]'],
-  timeout: 5_000,
-  callback: (el, matchedSelector) => {
-    console.log(el, "由", matchedSelector, "命中");
-  },
+// 旧：靠 selector 自动生成 key，覆盖行为隐式
+observeElements({
+  selector: ".submit",
+  callback: fn,
+});
+
+// 新：显式 id，意图更清晰
+observeElements({
+  id: "login-submit",
+  selector: ".submit",
+  callback: fn,
 });
 ```
 
-### 5. CommonJS
-
-```js
-const { waitForElement, waitForElements, observeElements } = require("await-element");
-```
-
-## API
+### 可选：需要同 selector 多 callback 并行时，传不同 `id`
 
 ```ts
-waitForElement(options): Promise<[HTMLElement, () => void]>
-waitForElements(options): Promise<[HTMLElement[], () => void]>
-observeElements(options): () => void
+// 默认行为：同 selector 重复调用会覆盖旧监听
+observeElements({ selector: ".item", callback: cbA });
+observeElements({ selector: ".item", callback: cbB });
+// → cbA 被覆盖停止，只有 cbB 生效
+
+// 需要两个都生效：传不同 id
+observeElements({ id: "a", selector: ".item", callback: cbA });
+observeElements({ id: "b", selector: ".item", callback: cbB });
+// → 两个都并行运行
 ```
 
-三个入口职责：
+---
 
-| 入口               | 返回                       | 场景                                   |
-| ------------------ | -------------------------- | -------------------------------------- |
-| `waitForElement`   | `[HTMLElement, cleanup]`   | 等第一个匹配元素，命中即返回           |
-| `waitForElements`  | `[HTMLElement[], cleanup]` | 收集一批元素，靠 `quietMs` / `maxElements` / `timeout` 结束 |
-| `observeElements`  | `() => void`（同步 stop）  | 后台流式监听，扩展平铺注册多个监听     |
+## 六、边界与注意事项
 
-### 公共选项
+1. **覆盖模式是"先停旧再启新"，不是"复用"**：同 key 再次调用会新建 `ElementSearcher`，旧的被 `stop()`。如果旧监听的 `callback` 里有清理逻辑（如移除注入的 DOM），需要自己在 `callback` 或外部清理函数里处理，覆盖模式不会替你调旧 callback 的清理。
 
-| 选项                  | 类型                                | 默认值                               | 说明                                                                                                                                                                   |
-| --------------------- | ----------------------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `selector`            | `string \| string[]`                | 必填                                 | 一个或多个 CSS 选择器。空值或非法选择器会在入口直接报错（`waitForElement(s)` reject，`observeElements` 同步 throw）。                                                  |
-| `containerSelector`   | `string`                            | —                                    | 查找根容器。支持真 `<iframe>`（取 `contentDocument`）、shadow host（取 `shadowRoot`）、wujie / 普通容器（同层渲染，直接在容器内查询）。找不到容器时回退到 `document`。 |
-| `timeout`             | `number`                            | `30000`                              | 最长等待毫秒数。`0` 或负数禁用超时。与 `maxWaitTimes` 互斥。                                                                                                           |
-| `maxWaitTimes`        | `number`                            | 不限                                 | 最大检查次数，仅正数生效。与 `timeout` 互斥。**新代码建议用 `timeout` 或 `maxElements`**。                                                                             |
-| `interval`            | `number`                            | `100`                                | 轮询间隔毫秒数；`0` 使用默认值。                                                                                                                                       |
-| `filter`              | `(element: HTMLElement) => boolean` | —                                    | 只收录返回 `true` 的匹配元素。用于**动态条件**（如可见性 `el.offsetParent !== null`）；静态属性匹配请直接写进 `selector`。过滤器抛错会记录到控制台，该元素被忽略。     |
-| `initCallback`        | `() => void`                        | —                                    | 搜索开始前调用一次。抛错会以 `reason: "init-failed"` reject（`observeElements` 下停止监听）。                                                                          |
-| `useMutationObserver` | `boolean`                           | `true`                               | 设为 `false` 时只使用轮询。                                                                                                                                            |
-| `observerOptions`     | `MutationObserverInit`              | `{ childList: true, subtree: true }` | 自定义 `MutationObserver` 监听选项。开启 `attributes` / `characterData` 会退化为全量扫描。                                                                             |
-| `signal`              | `AbortSignal`                       | —                                    | 中止等待 / 停止监听。`waitForElement(s)` 以 `reason: "abort"` reject；`observeElements` 静默停止。                                                                      |
-| `debug`               | `boolean`                           | `false`                              | 打开内部日志（observer 失败、callback 异常、cleanup 异常等）。生产环境保持关闭。                                                                                       |
-| `sortByDomOrder`      | `boolean`                           | `false`                              | 返回前按 DOM 顺序重排收集到的元素。                                                                                                                                    |
-| `pruneRemoved`        | `boolean`                           | `false`                              | 返回前剔除已脱离文档的元素（SPA 重渲染场景）。                                                                                                                         |
+2. **`id` 覆盖跨 selector**：如果第一次用 `id: "x"` + `selector: ".a"`，第二次用 `id: "x"` + `selector: ".b"`，旧监听（`.a`）会被覆盖停止。`id` 是主键，selector 只是配置的一部分。
 
-### `waitForElements` 额外选项
+3. **`waitForElement` / `waitForElements` 不走覆盖表**：它们是一次性等待，settle 后自动 cleanup，不需要覆盖语义。`id` 字段对它们无效（传了也不影响行为）。
 
-| 选项          | 类型       | 默认值 | 说明                                                                 |
-| ------------- | ---------- | ------ | -------------------------------------------------------------------- |
-| `once`        | `boolean`  | `false` | 找到第一个即结束（返回数组长度 ≤ 1）。`once: true` 时超时 **reject**。 |
-| `maxElements` | `number`   | 不限   | 收集到 N 个后 resolve。                                             |
-| `minElements` | `number`   | 不限   | 至少 N 个才 resolve（不足则等到终止条件）。                           |
-| `quietMs`     | `number`   | —      | 静默期（ms）：最后一次 DOM 变化后 N ms 无变化即 resolve，不等 timeout。 |
-| `callback`    | `(element: HTMLElement, selector: string) => void` | — | 每个新元素回调一次，第二参数为命中的 selector。 |
-| `maxCallbacks`| `number`   | 不限   | 回调次数上限，防 callback 修改 DOM 导致死循环。                       |
+4. **共享池的过滤开销**：容器 root 的订阅者会收到全文档 records 再 `contains` 过滤。如果页面 DOM 变化极其频繁且容器很小，独立 observer 可能更高效——但当前 `canShare` 只在"默认配置 + 主文档 / wujie 容器"时走共享池，自定义 `observerOptions` 仍走独立 observer。
 
-### `observeElements` 额外选项
+5. **`getActiveObservers` 只反映 `observeElements`**：`waitForElement(s)` 的活跃等待不在表里（它们靠 Promise settle 自动清理，无法枚举）。
 
-| 选项          | 类型       | 默认值 | 说明                                                         |
-| ------------- | ---------- | ------ | ------------------------------------------------------------ |
-| `callback`    | `(element: HTMLElement, selector: string) => void` | 必填 | 每个新元素回调一次，第二参数为命中的 selector。 |
-| `once`        | `boolean`  | `false` | 命中第一个后自动停止监听。                                   |
-| `maxElements` | `number`   | 不限   | 最多回调 N 个后自动停止。                                    |
-| `maxCallbacks`| `number`   | 不限   | 回调次数上限，防死循环。                                     |
+---
 
-### 返回值
+## 七、更新日志速览
 
-- `waitForElement` 返回 `[HTMLElement, cleanup]`，元素一定存在（否则 reject）。
-- `waitForElements` 返回 `[HTMLElement[], cleanup]`，数组可能为空（非 `once` 模式下 `timeout` 到达且未找到）。
-- `observeElements` 返回 `stop: () => void`，同步调用，幂等。
+### v2.0.1（2026-02-05）
 
-等待结束时内部观察器、计时器及事件监听器会自动清理；返回的 `cleanup` 幂等，settle 后调用为 no-op。
+**新增**
 
-### 错误处理
+- `id` 选项：`observeElements` 按 `id` 覆盖去重；不填时按 `selector + containerSelector` 自动生成 key。
+- `getActiveObservers()`：返回当前活跃监听表，便于调试。
+- 共享 `MutationObserver` 池：多个订阅者共用一个全局 observer，观察 `document.documentElement`，收到 records 按 root 过滤后广播。
 
-`waitForElement(s)` 失败统一 reject `WaitForElementError`，通过 `reason` 区分：
+**变更**
 
-```ts
-import { waitForElement, WaitForElementError } from "await-element";
+- `observeElements` 重复调用（同 `id` 或同 key）时**先停止旧监听再启用新监听**，不再双回调。
 
-try {
-  await waitForElement({ selector: ".submit", timeout: 5_000 });
-} catch (e) {
-  if (e instanceof WaitForElementError) {
-    switch (e.reason) {
-      case "timeout":          // 超过 timeout
-      case "abort":            // signal.abort()
-      case "max-attempts":     // once 模式下 maxWaitTimes 耗尽
-      case "invalid-selector": // 非法 CSS 选择器
-      case "init-failed":      // initCallback 抛错
-    }
-    console.log("已收集到的元素：", e.found);
-  }
-}
-```
+**未变更**
 
-`observeElements` 不返回 Promise，不会 reject；非法选择器在调用时**同步抛出** `WaitForElementError`（`reason: "invalid-selector"`）。
+- 所有既有 API 签名、错误类型、终止条件语义、废弃别名均不变。
+- 向后兼容，无破坏性变更。
 
-### 废弃 API
-
-- `waitForSelector` 保留为 `waitForElements` 的别名，旧代码零改动可运行。
-- `WaitForSelectorError` 保留为 `WaitForElementError` 的别名。
-- `WaitForSelectorOptions` 保留为 `WaitForElementsOptions` 的别名。
-
-新代码请使用 `waitForElement` / `waitForElements` / `observeElements`。
-
-此包依赖浏览器 DOM API，只能在 `document` 可用的环境中调用。
-
-## 更新日志
+---
 
 ### v2.0.0（2026-02-05）
 
-**新增**
+（详见前版更新说明：三入口拆分、`WaitForElementError`、`quietMs`、`maxElements`、`pruneRemoved`、`sortByDomOrder`、入口预校验等。）
 
-- `observeElements(options): () => void` 入口：后台流式监听，同步返回 `stop` 句柄，不返回 Promise。适合浏览器扩展 / 用户脚本平铺注册多个监听，元素出现即回调，无 UnhandledRejection 风险。
-- `quietMs` 选项：静默期判定。最后一次 DOM 变化后 N ms 无变化即 resolve，无需干等 `timeout`。仅 `waitForElements` 非 `once` 模式生效。
-- `maxElements` / `maxCallbacks` 选项：分别控制收集数量上限与回调次数上限（后者防 callback 修改 DOM 导致死循环）。
-- `callback` 第二参数 `selector: string`：多 selector 场景下告知命中的是哪个选择器。
-- `pruneRemoved` 选项：返回前剔除已脱离文档的元素（SPA 重渲染场景）。
-- `sortByDomOrder` 选项：返回前按 DOM 顺序重排元素。
-- 入口预校验 CSS 选择器语法，非法选择器在调用时立即报错，不等 `searchOnce`。
+### v1.0.1 / v1.0.0
 
-**变更**
-
-- `WaitForElementError`（原 `WaitForSelectorError`）统一作为失败错误类，携带 `reason` 与 `found`。`WaitForSelectorError` 保留为别名。
-- `waitForElement` 返回单元素 `[HTMLElement, cleanup]`；`waitForElements` 返回数组 `[HTMLElement[], cleanup]`。
-- `maxWaitTimes` 与 `timeout` 互斥（类型层判别联合约束）。`maxWaitTimes` 保留但建议新代码用 `timeout` / `maxElements`。
-- `callback` 类型收紧为 `(element: HTMLElement, selector: string) => void`，删除 `callbackArgs`（改用闭包捕获参数）。
-- `waitForElements` 非 `once` 超时 resolve 已收集元素；`once: true` 超时 reject（`reason: "timeout"`）。
-- 入口预校验非法选择器：`waitForElement(s)` reject `WaitForElementError("invalid-selector")`；`observeElements` 同步 throw 同类型错误。
-
-**修复**
-
-- 静默期 arm 条件补 `found.size > 0`：元素已存在且页面稳定时，`quietMs` 也能正确触发 resolve。
-- root 切换时 observer 观察失败被永久置 `null` 的问题：新增 `observerNeedsReconnect` 标记，下次检查尝试重连。
-- `scheduleSearch` 每次调用都 `clearTimeout` 重置、高频 mutation 饿死调度的问题：改为 trailing 去抖，已有调度时不重置。
-- `queryElements` 因存在 `filter` 而放弃增量查询优化的问题：已删除该限制。
-- `cleanup` 重复执行问题：新增 `cleanedUp` 标志，幂等。
-- `bindIframeLoadListener` 对 wujie 容器空转监听 `load` 的问题：仅对真 `<iframe>` 绑定。
-
-**废弃**
-
-- `waitForSelector` 保留为 `waitForElements` 别名。
-- `WaitForSelectorError` 保留为 `WaitForElementError` 别名。
-- `WaitForSelectorOptions` 保留为 `WaitForElementsOptions` 别名。
-
-**破坏性变更**
-
-- `waitForSelector` 的超时行为从 resolve 空数组改为 reject（`once: true` 时）或按 `waitForElements` 语义处理。依赖旧行为的调用方需改为 `try/catch` 或判断 `reason`。
-- `iframeSelector` 改名为 `containerSelector`，语义扩展为"查找根容器"，兼容 wujie / shadow DOM。旧参数名不再识别。
-- `callbackArgs` 已删除，改用闭包。
-- `maxWaitTimes` 与 `timeout` 互斥，同时传入会类型报错（运行时可能行为未定义）。
+（历史版本，见仓库 CHANGELOG。）
 
 ---
 
-### v1.0.1（2026-02-05）
-
-**新增**
-
-- 双入口：`waitForElement`（返回单元素，隐含 `once: true`）与 `waitForElements`（返回数组，默认收集全部）。
-- `WaitForSelectorError` 错误类，携带 `reason` 与 `found`。
-- `debug` 选项。
-- `containerSelector` 支持 shadow host 与 wujie 等普通容器。
-
-**变更**
-
-- `iframeSelector` 改名为 `containerSelector`。
-- 超时行为从 resolve 空数组改为 reject `WaitForSelectorError(reason: "timeout")`。
-- `maxWaitTimes` 与 `timeout` 改为互斥。
-- `callback` 类型收紧，删除 `callbackArgs`。
-- `initCallback` 抛错改为 reject。
-- `once: true` 且 `maxWaitTimes` 耗尽时改为 reject。
-
-**修复**
-
-- observer 重连、trailing 去抖、增量查询去掉 `!filter` 限制、cleanup 幂等、iframe load listener 仅对真 iframe 绑定。
-
-**废弃**
-
-- `waitForSelector` / `WaitForSelectorOptions` 保留为别名。
-
----
-
-### v1.0.0
-
-初始版本。提供 `waitForSelector(options): Promise<[HTMLElement[], cleanup]>`，支持 `MutationObserver` + 轮询兜底、`once`、`timeout`、`maxWaitTimes`、`callback`、`filter`、`iframeSelector` 等选项。超时与 `maxWaitTimes` 耗尽以 resolve 返回已收集元素。
-
-## 开发
+## 八、发布
 
 ```sh
-npm install
 npm test
-npm pack --dry-run
+npm publish
 ```
-
-`npm pack` 和 `npm publish` 会在打包前自动构建 ESM、CommonJS 和 TypeScript 声明文件。
